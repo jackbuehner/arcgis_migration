@@ -1,0 +1,5 @@
+.git
+initial_code_with_secrets.7z
+.env
+node_modules
+*.csv
