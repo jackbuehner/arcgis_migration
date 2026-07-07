@@ -36,9 +36,6 @@ export async function migrateUserContent(
       from,
       to,
       true, // since there is a 512 group limit, delete single-user groups
-      [
-        "da60b0548c6c4f209ad5799c4e806e6f", // Furman University GIS Community Members - built-in internal group that is based on Furman's ArcGIS Community Hub membership.
-      ],
     );
     if (!groupMembershipMigrationResult.success) {
       console.error(
@@ -271,16 +268,39 @@ async function migrateGroupMemberships(
   from: string,
   to: string,
   deleteSingleUserGroups = false,
-  skipGroups: string[] = [],
 ) {
-  const groups = await getUserGroups(from, API_KEY, ARCGIS_ORGANIZATION_ID);
-  const ownerGroups = groups.filter((group) => {
+  const [groups, ownOrgId] = await Promise.all([
+    getUserGroups(from, API_KEY, ARCGIS_ORGANIZATION_ID),
+    getOwnOrgId(API_KEY, ARCGIS_ORGANIZATION_ID),
+  ]);
+
+  // The lightweight group objects returned by getUserGroups don't include
+  // orgId, so it has to be looked up per group via the group info endpoint.
+  const groupOrgIds = await Promise.all(
+    groups.map((group) =>
+      getGroupOrgId(API_KEY, ARCGIS_ORGANIZATION_ID, group.id),
+    ),
+  );
+
+  // Groups belonging to another organization cannot have their ownership,
+  // membership, or name changed by this org's admins
+  const foreignGroups = groups.filter(
+    (_group, i) => groupOrgIds[i] !== ownOrgId,
+  );
+  for (const group of foreignGroups) {
+    console.log(
+      `    > Skipping group ${group.id} (${group.title}) because it belongs to a different organization`,
+    );
+  }
+  const localGroups = groups.filter((_group, i) => groupOrgIds[i] === ownOrgId);
+
+  const ownerGroups = localGroups.filter((group) => {
     return group.owner === from;
   });
-  const adminGroups = groups.filter((group) => {
+  const adminGroups = localGroups.filter((group) => {
     return group.userMembership.memberType === "admin";
   });
-  const memberGroups = groups.filter((group) => {
+  const memberGroups = localGroups.filter((group) => {
     return (
       group.userMembership.memberType === "member" ||
       // groups that were formerly owned by the user sometimes still show the "owner" member type
@@ -290,9 +310,7 @@ async function migrateGroupMemberships(
 
   const deletedSingleUserGroups = new Set<string>();
 
-  for (const group of ownerGroups.filter(
-    (group) => !skipGroups.includes(group.id),
-  )) {
+  for (const group of ownerGroups) {
     const isSingleUserGroup = await getGroupMembership(
       API_KEY,
       ARCGIS_ORGANIZATION_ID,
@@ -337,10 +355,7 @@ async function migrateGroupMemberships(
   }
 
   for (const group of adminGroups) {
-    if (
-      deletedSingleUserGroups.has(group.id) ||
-      skipGroups.includes(group.id)
-    ) {
+    if (deletedSingleUserGroups.has(group.id)) {
       continue;
     }
 
@@ -360,10 +375,7 @@ async function migrateGroupMemberships(
   }
 
   for (const group of memberGroups) {
-    if (
-      deletedSingleUserGroups.has(group.id) ||
-      skipGroups.includes(group.id)
-    ) {
+    if (deletedSingleUserGroups.has(group.id)) {
       continue;
     }
 
@@ -378,12 +390,165 @@ async function migrateGroupMemberships(
       console.error(
         `Failed to add user ${to} as member to group ${group.id} (${group.title})`,
       );
-      console.error(JSON.stringify(group, null, 2));
       return { success: false as const };
     }
   }
 
   return { success: true as const, deletedGroupIds: deletedSingleUserGroups };
+}
+
+let _ownOrgIdPromise: Promise<string> | undefined;
+
+/**
+ * Gets the id of the organization identified by ARCGIS_ORGANIZATION_ID.
+ * Since this id never changes, we reuse the same fetch promise for all calls.
+ */
+function getOwnOrgId(
+  API_KEY: string,
+  ARCGIS_ORGANIZATION_ID: string,
+): Promise<string> {
+  if (!_ownOrgIdPromise) {
+    _ownOrgIdPromise = fetchOwnOrgId(API_KEY, ARCGIS_ORGANIZATION_ID);
+  }
+  return _ownOrgIdPromise;
+}
+
+async function fetchOwnOrgId(
+  API_KEY: string,
+  ARCGIS_ORGANIZATION_ID: string,
+): Promise<string> {
+  const url = new URL(
+    `https://${ARCGIS_ORGANIZATION_ID}.maps.arcgis.com/sharing/rest/portals/self`,
+  );
+  url.searchParams.append("f", "json");
+  url.searchParams.append("token", API_KEY);
+
+  return fetch(url.href, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      referer: `https://${ARCGIS_ORGANIZATION_ID}.maps.arcgis.com`,
+    },
+  })
+    .then(async (response) => {
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(
+          `Failed to get organization info: ${response.status} ${response.statusText} - ${text}`,
+        );
+      }
+
+      if (response.headers.get("content-type")?.includes("application/json")) {
+        return response.json();
+      }
+
+      const text = await response.text();
+      throw new Error(
+        `Invalid response from ArcGIS Online: ${response.status} ${response.statusText} - ${text}`,
+      );
+    })
+    .then((json: unknown) => {
+      if (
+        typeof json === "object" &&
+        json !== null &&
+        "error" in json &&
+        json.error
+      ) {
+        throw new Error(
+          `Error getting organization info: ${JSON.stringify(json.error)}`,
+        );
+      }
+
+      if (
+        typeof json !== "object" ||
+        json === null ||
+        !("id" in json) ||
+        typeof json.id !== "string"
+      ) {
+        throw new Error(
+          `Invalid response from ArcGIS Online: ${JSON.stringify(json)}`,
+        );
+      }
+
+      return json.id;
+    });
+}
+
+/**
+ * Gets the id of the organization that owns a group. The group
+ * objects returned by getUserGroups do not include orgId, which
+ * is why we need to directly query the group info endpoint to get it.
+ */
+async function getGroupOrgId(
+  API_KEY: string,
+  ARCGIS_ORGANIZATION_ID: string,
+  groupId: string,
+): Promise<string> {
+  const url = new URL(
+    `https://${ARCGIS_ORGANIZATION_ID}.maps.arcgis.com/sharing/rest/community/groups/${groupId}`,
+  );
+  url.searchParams.append("f", "json");
+  url.searchParams.append("token", API_KEY);
+
+  return fetch(url.href, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      referer: `https://${ARCGIS_ORGANIZATION_ID}.maps.arcgis.com`,
+    },
+  })
+    .then(async (response) => {
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(
+          `Failed to get group ${groupId} info: ${response.status} ${response.statusText} - ${text}`,
+        );
+      }
+
+      if (response.headers.get("content-type")?.includes("application/json")) {
+        return response.json();
+      }
+
+      const text = await response.text();
+      throw new Error(
+        `Invalid response from ArcGIS Online: ${response.status} ${response.statusText} - ${text}`,
+      );
+    })
+    .then((json: unknown) => {
+      if (typeof json !== "object" || json === null) {
+        throw new Error(
+          `Invalid response from ArcGIS Online: ${JSON.stringify(json)}`,
+        );
+      }
+
+      if ("error" in json && json.error) {
+        if (
+          typeof json.error === "object" &&
+          "code" in json.error &&
+          json.error.code === 403
+        ) {
+          // The group belongs to another organization and it does not allow public access.
+          return "unknown-foreign-org";
+        }
+
+        throw new Error(
+          `Error getting group ${groupId} info: ${JSON.stringify(json.error)}`,
+        );
+      }
+
+      if (
+        typeof json !== "object" ||
+        json === null ||
+        !("orgId" in json) ||
+        typeof json.orgId !== "string"
+      ) {
+        throw new Error(
+          `Invalid response from ArcGIS Online: ${JSON.stringify(json)}`,
+        );
+      }
+
+      return json.orgId;
+    });
 }
 
 async function getUserGroups(
